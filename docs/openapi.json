@@ -1,0 +1,1379 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Factory Logistics & Bay Interlock API",
+    "version": "1.0.0",
+    "description": "REST API for the bay interlock system. Clients submit **intents** (telemetry events, operator commands, simulated PLC responses), never raw signal states.\n\nSafety invariants enforced server-side: no conflicting greens; GREEN \u2192 YELLOW (5 s) \u2192 ALL_RED (2 s) \u2192 GREEN only; desired vs actual signals tracked separately, divergence or ACK timeout puts the junction into DEGRADED (all red).\n\nLive updates: `GET /api/stream?junction_id=\u2026` (Server-Sent Events, `snapshot` events). Errors always have the shape `{ \"error\": { \"code\", \"message\", \"details?\" } }`."
+  },
+  "servers": [
+    {
+      "url": "http://localhost:4000",
+      "description": "Local"
+    },
+    {
+      "url": "{baseUrl}",
+      "description": "Deployed",
+      "variables": {
+        "baseUrl": {
+          "default": "https://your-app.onrender.com"
+        }
+      }
+    }
+  ],
+  "tags": [
+    {
+      "name": "Telemetry"
+    },
+    {
+      "name": "Junctions"
+    },
+    {
+      "name": "Operator commands"
+    },
+    {
+      "name": "Audit"
+    },
+    {
+      "name": "Controller (simulated PLC)"
+    },
+    {
+      "name": "System"
+    }
+  ],
+  "paths": {
+    "/api/health": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "summary": "Liveness probe",
+        "responses": {
+          "200": {
+            "description": "Up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {
+                  "ok": true,
+                  "time": 1765094400000
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/telemetry/events": {
+      "post": {
+        "tags": [
+          "Telemetry"
+        ],
+        "summary": "Ingest a vehicle event (idempotent)",
+        "description": "Deduplicated by `event_id`. Out-of-order events are handled per vehicle via `sequence_no`: anything at or below the highest applied number is ignored as `stale`. A CLEARED for a vehicle not in the queue is a no-op, so queues never go below zero. An EMERGENCY arrival triggers preemption immediately.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TelemetryEvent"
+              },
+              "examples": {
+                "Truck arrives": {
+                  "summary": "Truck arrives",
+                  "value": {
+                    "event_id": "evt-0001",
+                    "junction_id": "junction-a",
+                    "event_type": "VEHICLE_ARRIVED",
+                    "vehicle_id": "truck-17",
+                    "vehicle_type": "TRUCK",
+                    "direction": "NORTH",
+                    "sequence_no": 1,
+                    "timestamp": "2026-12-07T08:00:00Z"
+                  }
+                },
+                "Truck clears": {
+                  "summary": "Truck clears",
+                  "value": {
+                    "event_id": "evt-0002",
+                    "junction_id": "junction-a",
+                    "event_type": "VEHICLE_CLEARED",
+                    "vehicle_id": "truck-17",
+                    "vehicle_type": "TRUCK",
+                    "direction": "NORTH",
+                    "sequence_no": 2,
+                    "timestamp": "2026-12-07T08:00:00Z"
+                  }
+                },
+                "Emergency arrives": {
+                  "summary": "Emergency arrives",
+                  "value": {
+                    "event_id": "evt-0003",
+                    "junction_id": "junction-a",
+                    "event_type": "VEHICLE_ARRIVED",
+                    "vehicle_id": "amb-1",
+                    "vehicle_type": "EMERGENCY",
+                    "direction": "EAST",
+                    "sequence_no": 1,
+                    "timestamp": "2026-12-07T08:00:00Z"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Processed. `status` is one of accepted, updated, duplicate, stale, ignored_not_in_queue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {
+                  "status": "accepted",
+                  "version": 12,
+                  "mode": "AUTOMATIC"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Body is not valid JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown junction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "IDEMPOTENCY_CONFLICT: event_id reused with a different payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Content-Type must be application/json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "VALIDATION_ERROR: malformed payload (details lists every problem)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/junctions": {
+      "get": {
+        "tags": [
+          "Junctions"
+        ],
+        "summary": "List junctions with live snapshots",
+        "responses": {
+          "200": {
+            "description": "Junctions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/JunctionView"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Junctions"
+        ],
+        "summary": "Create / configure a junction dynamically",
+        "description": "Phases default to NS (NORTH+SOUTH) and EW (EAST+WEST). A direction may belong to only one phase. Yellow (5000 ms) and all-red (2000 ms) are fixed by the safety spec and cannot be changed.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateJunction"
+              },
+              "examples": {
+                "Default 4-way": {
+                  "summary": "Default 4-way",
+                  "value": {
+                    "id": "junction-b",
+                    "name": "Junction B"
+                  }
+                },
+                "T-junction": {
+                  "summary": "T-junction",
+                  "value": {
+                    "id": "junction-c",
+                    "name": "Junction C",
+                    "phases": [
+                      {
+                        "id": "NS",
+                        "directions": [
+                          "NORTH",
+                          "SOUTH"
+                        ]
+                      },
+                      {
+                        "id": "E",
+                        "directions": [
+                          "EAST"
+                        ]
+                      }
+                    ],
+                    "timing": {
+                      "minGreenMs": 6000,
+                      "maxGreenMs": 30000
+                    }
+                  }
+                },
+                "Single-lane (each approach alone)": {
+                  "summary": "Single-lane (each approach alone)",
+                  "value": {
+                    "id": "junction-d",
+                    "name": "Junction D",
+                    "phases": [
+                      {
+                        "id": "N",
+                        "directions": [
+                          "NORTH"
+                        ]
+                      },
+                      {
+                        "id": "E",
+                        "directions": [
+                          "EAST"
+                        ]
+                      },
+                      {
+                        "id": "S",
+                        "directions": [
+                          "SOUTH"
+                        ]
+                      },
+                      {
+                        "id": "W",
+                        "directions": [
+                          "WEST"
+                        ]
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JunctionView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Already exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/junctions/{id}": {
+      "get": {
+        "tags": [
+          "Junctions"
+        ],
+        "summary": "Current snapshot (desired vs actual signals, queues, mode, scores)",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "junction-a"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JunctionView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown junction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/junctions/{id}/commands": {
+      "post": {
+        "tags": [
+          "Operator commands"
+        ],
+        "summary": "Submit an operator intent",
+        "description": "`MANUAL_GREEN_REQUEST` safely transitions to the requested phase (YELLOW \u2192 ALL_RED first) and holds it until `RETURN_TO_AUTOMATIC` or `ttl_ms` expiry (default 120 s). Conflicting operators: last writer wins and the supersession is audited; send `expected_version` to get 409 instead if the junction changed since you looked. EMERGENCY always overrides MANUAL. In DEGRADED, manual requests are rejected; `RETURN_TO_AUTOMATIC` acts as the fault reset and only succeeds once the controller has confirmed ALL_RED. Raw signal fields (`signals`, `state`, `desired_signals`) are rejected with 422.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "junction-a"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OperatorCommand"
+              },
+              "examples": {
+                "Manual green by phase": {
+                  "summary": "Manual green by phase",
+                  "value": {
+                    "type": "MANUAL_GREEN_REQUEST",
+                    "operator_id": "op-ajwad",
+                    "phase_id": "EW",
+                    "ttl_ms": 60000
+                  }
+                },
+                "Manual green by direction": {
+                  "summary": "Manual green by direction",
+                  "value": {
+                    "type": "MANUAL_GREEN_REQUEST",
+                    "operator_id": "op-ajwad",
+                    "direction": "NORTH"
+                  }
+                },
+                "Strict (reject if stale view)": {
+                  "summary": "Strict (reject if stale view)",
+                  "value": {
+                    "type": "MANUAL_GREEN_REQUEST",
+                    "operator_id": "op-ajwad",
+                    "phase_id": "NS",
+                    "expected_version": 42
+                  }
+                },
+                "Return to automatic / reset fault": {
+                  "summary": "Return to automatic / reset fault",
+                  "value": {
+                    "type": "RETURN_TO_AUTOMATIC",
+                    "operator_id": "op-ajwad"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {
+                  "outcome": {
+                    "status": "accepted",
+                    "phaseId": "EW",
+                    "expiresAt": 1765094460000,
+                    "version": 31,
+                    "mode": "MANUAL"
+                  },
+                  "junction": {
+                    "id": "junction-a",
+                    "mode": "MANUAL"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown junction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "VERSION_CONFLICT or COMMAND_REJECTED (e.g. DEGRADED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid command",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/junctions/{id}/history": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Immutable audit log, filterable, newest first",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "junction-a"
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated event types, e.g. STAGE_CHANGED,MODE_CHANGED",
+            "example": "STAGE_CHANGED,MODE_CHANGED"
+          },
+          {
+            "name": "direction",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "NORTH",
+                "SOUTH",
+                "EAST",
+                "WEST"
+              ]
+            }
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "AUTOMATIC",
+                "MANUAL",
+                "EMERGENCY",
+                "DEGRADED"
+              ]
+            }
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Substring match, e.g. operator:op-1"
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Epoch ms or ISO date"
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Epoch ms or ISO date"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "maximum": 500
+            }
+          },
+          {
+            "name": "before_id",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Cursor: pass nextCursor from the previous page"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of audit entries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryPage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown junction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/controller/ack": {
+      "post": {
+        "tags": [
+          "Controller (simulated PLC)"
+        ],
+        "summary": "Simulate a PLC response: ACK, NACK, OFFLINE or delayed ACK",
+        "description": "Applies to the junction's pending command unless `command_id` is given. `DELAYED_ACK` is scheduled with a timer (never blocks). If the delay exceeds the ACK timeout (3 s) the junction goes DEGRADED and the late ACK is ignored as stale. `reported_signals` lets you simulate a controller reporting a different state (\u2192 STATE_DIVERGENCE).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ControllerAck"
+              },
+              "examples": {
+                "ACK": {
+                  "summary": "ACK",
+                  "value": {
+                    "junction_id": "junction-a",
+                    "response": "ACK"
+                  }
+                },
+                "NACK": {
+                  "summary": "NACK",
+                  "value": {
+                    "junction_id": "junction-a",
+                    "response": "NACK",
+                    "reason": "relay fault"
+                  }
+                },
+                "OFFLINE": {
+                  "summary": "OFFLINE",
+                  "value": {
+                    "junction_id": "junction-a",
+                    "response": "OFFLINE"
+                  }
+                },
+                "Delayed ACK (5 s, causes timeout)": {
+                  "summary": "Delayed ACK (5 s, causes timeout)",
+                  "value": {
+                    "junction_id": "junction-a",
+                    "response": "DELAYED_ACK",
+                    "delay_ms": 5000
+                  }
+                },
+                "ACK with divergent state": {
+                  "summary": "ACK with divergent state",
+                  "value": {
+                    "junction_id": "junction-a",
+                    "response": "ACK",
+                    "reported_signals": {
+                      "NORTH": "GREEN",
+                      "SOUTH": "GREEN",
+                      "EAST": "RED",
+                      "WEST": "RED"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Scheduled / delivered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {
+                  "accepted": true,
+                  "response": "DELAYED_ACK",
+                  "scheduledInMs": 5000
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown junction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/controller/{id}": {
+      "get": {
+        "tags": [
+          "Controller (simulated PLC)"
+        ],
+        "summary": "Current simulator behaviour",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "junction-a"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Behaviour",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {
+                  "junctionId": "junction-a",
+                  "behavior": {
+                    "mode": "AUTO_ACK",
+                    "ackDelayMs": 250
+                  },
+                  "behaviors": [
+                    "AUTO_ACK",
+                    "MANUAL",
+                    "AUTO_NACK",
+                    "OFFLINE",
+                    "STUCK"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/controller/{id}/behavior": {
+      "put": {
+        "tags": [
+          "Controller (simulated PLC)"
+        ],
+        "summary": "Change simulator behaviour",
+        "description": "AUTO_ACK: ACKs every command after ack_delay_ms. MANUAL: waits for POST /api/controller/ack. AUTO_NACK: rejects everything. OFFLINE: drops commands (timeout). STUCK: ACKs but reports the previous signals (divergence).",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "junction-a"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Behavior"
+              },
+              "examples": {
+                "Manual": {
+                  "summary": "Manual",
+                  "value": {
+                    "mode": "MANUAL"
+                  }
+                },
+                "Auto ACK 250ms": {
+                  "summary": "Auto ACK 250ms",
+                  "value": {
+                    "mode": "AUTO_ACK",
+                    "ack_delay_ms": 250
+                  }
+                },
+                "Stuck relay": {
+                  "summary": "Stuck relay",
+                  "value": {
+                    "mode": "STUCK"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid mode",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/stream": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "summary": "Live updates (Server-Sent Events)",
+        "description": "Emits `event: snapshot` with a JunctionView on every change plus a 1 s heartbeat. Use EventSource in the browser; Postman/Swagger can't render a stream.",
+        "parameters": [
+          {
+            "name": "junction_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "junction-a"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "text/event-stream",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown junction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "example": "VALIDATION_ERROR"
+              },
+              "message": {
+                "type": "string"
+              },
+              "details": {}
+            }
+          }
+        }
+      },
+      "TelemetryEvent": {
+        "type": "object",
+        "required": [
+          "event_id",
+          "junction_id",
+          "event_type",
+          "vehicle_id",
+          "vehicle_type",
+          "direction",
+          "sequence_no",
+          "timestamp"
+        ],
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "description": "Idempotency key"
+          },
+          "junction_id": {
+            "type": "string"
+          },
+          "event_type": {
+            "type": "string",
+            "enum": [
+              "VEHICLE_ARRIVED",
+              "VEHICLE_CLEARED"
+            ]
+          },
+          "vehicle_id": {
+            "type": "string"
+          },
+          "vehicle_type": {
+            "type": "string",
+            "enum": [
+              "EMERGENCY",
+              "TRUCK",
+              "FORKLIFT",
+              "EMPLOYEE_VEHICLE"
+            ]
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "NORTH",
+              "SOUTH",
+              "EAST",
+              "WEST"
+            ]
+          },
+          "sequence_no": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Monotonic per vehicle"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "description": "ISO-8601 with timezone"
+          }
+        },
+        "example": {
+          "event_id": "evt-0001",
+          "junction_id": "junction-a",
+          "event_type": "VEHICLE_ARRIVED",
+          "vehicle_id": "truck-17",
+          "vehicle_type": "TRUCK",
+          "direction": "NORTH",
+          "sequence_no": 1,
+          "timestamp": "2026-12-07T08:00:00Z"
+        }
+      },
+      "CreateJunction": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          },
+          "name": {
+            "type": "string"
+          },
+          "phases": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 4,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "directions": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "NORTH",
+                      "SOUTH",
+                      "EAST",
+                      "WEST"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "timing": {
+            "type": "object",
+            "properties": {
+              "minGreenMs": {
+                "type": "integer"
+              },
+              "maxGreenMs": {
+                "type": "integer"
+              },
+              "ackTimeoutMs": {
+                "type": "integer"
+              },
+              "manualOverrideTtlMs": {
+                "type": "integer"
+              },
+              "emergencyMaxHoldMs": {
+                "type": "integer"
+              },
+              "starvationThresholdMs": {
+                "type": "integer"
+              }
+            }
+          },
+          "weights": {
+            "type": "object",
+            "properties": {
+              "queue": {
+                "type": "number"
+              },
+              "priority": {
+                "type": "number"
+              },
+              "waitPerSecond": {
+                "type": "number"
+              },
+              "waitCapSeconds": {
+                "type": "number"
+              },
+              "starvationBoost": {
+                "type": "number"
+              },
+              "hysteresis": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      },
+      "OperatorCommand": {
+        "type": "object",
+        "required": [
+          "type",
+          "operator_id"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "MANUAL_GREEN_REQUEST",
+              "RETURN_TO_AUTOMATIC"
+            ]
+          },
+          "operator_id": {
+            "type": "string"
+          },
+          "phase_id": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "NORTH",
+              "SOUTH",
+              "EAST",
+              "WEST"
+            ]
+          },
+          "ttl_ms": {
+            "type": "integer",
+            "minimum": 5000,
+            "maximum": 3600000
+          },
+          "expected_version": {
+            "type": "integer"
+          }
+        }
+      },
+      "ControllerAck": {
+        "type": "object",
+        "required": [
+          "junction_id",
+          "response"
+        ],
+        "properties": {
+          "junction_id": {
+            "type": "string"
+          },
+          "response": {
+            "type": "string",
+            "enum": [
+              "ACK",
+              "NACK",
+              "OFFLINE",
+              "DELAYED_ACK"
+            ]
+          },
+          "command_id": {
+            "type": "string"
+          },
+          "delay_ms": {
+            "type": "integer",
+            "maximum": 60000
+          },
+          "reported_signals": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "enum": [
+                "GREEN",
+                "YELLOW",
+                "RED"
+              ]
+            },
+            "example": {
+              "NORTH": "RED",
+              "SOUTH": "RED",
+              "EAST": "GREEN",
+              "WEST": "GREEN"
+            }
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "Behavior": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "AUTO_ACK",
+              "MANUAL",
+              "AUTO_NACK",
+              "OFFLINE",
+              "STUCK"
+            ]
+          },
+          "ack_delay_ms": {
+            "type": "integer"
+          }
+        }
+      },
+      "JunctionView": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "AUTOMATIC",
+              "MANUAL",
+              "EMERGENCY",
+              "DEGRADED"
+            ]
+          },
+          "stage": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "GREEN",
+                  "YELLOW",
+                  "ALL_RED"
+                ]
+              },
+              "phaseId": {
+                "type": "string",
+                "nullable": true
+              },
+              "nextPhaseId": {
+                "type": "string",
+                "nullable": true
+              },
+              "remainingMs": {
+                "type": "integer",
+                "nullable": true
+              },
+              "awaitingAck": {
+                "type": "boolean"
+              }
+            }
+          },
+          "desiredSignals": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "enum": [
+                "GREEN",
+                "YELLOW",
+                "RED"
+              ]
+            },
+            "example": {
+              "NORTH": "RED",
+              "SOUTH": "RED",
+              "EAST": "GREEN",
+              "WEST": "GREEN"
+            }
+          },
+          "actualSignals": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "enum": [
+                "GREEN",
+                "YELLOW",
+                "RED"
+              ]
+            },
+            "example": {
+              "NORTH": "RED",
+              "SOUTH": "RED",
+              "EAST": "GREEN",
+              "WEST": "GREEN"
+            },
+            "nullable": true,
+            "description": "Last controller-confirmed state; null = unknown"
+          },
+          "inSync": {
+            "type": "boolean"
+          },
+          "controller": {
+            "type": "object",
+            "properties": {
+              "link": {
+                "type": "string",
+                "enum": [
+                  "ONLINE",
+                  "OFFLINE",
+                  "UNKNOWN"
+                ]
+              },
+              "pendingCommand": {
+                "type": "object",
+                "nullable": true
+              },
+              "lastAckAt": {
+                "type": "integer",
+                "nullable": true
+              }
+            }
+          },
+          "queues": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "count": {
+                  "type": "integer"
+                },
+                "byType": {
+                  "type": "object"
+                },
+                "vehicles": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          },
+          "emergencies": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "manual": {
+            "type": "object",
+            "nullable": true
+          },
+          "degraded": {
+            "type": "object",
+            "nullable": true
+          },
+          "scores": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "phaseId": {
+                  "type": "string"
+                },
+                "score": {
+                  "type": "number"
+                },
+                "queue": {
+                  "type": "integer"
+                },
+                "starving": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      },
+      "HistoryPage": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "at": {
+                  "type": "integer"
+                },
+                "type": {
+                  "type": "string",
+                  "example": "STAGE_CHANGED"
+                },
+                "mode": {
+                  "type": "string"
+                },
+                "direction": {
+                  "type": "string"
+                },
+                "phaseId": {
+                  "type": "string"
+                },
+                "actor": {
+                  "type": "string"
+                },
+                "stateVersion": {
+                  "type": "integer"
+                },
+                "details": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "nextCursor": {
+            "type": "integer",
+            "nullable": true
+          },
+          "availableTypes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  }
+}

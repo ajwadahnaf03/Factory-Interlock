@@ -1,0 +1,10 @@
+# Render Blueprint: New > Blueprint > pick this repo. One web service runs the API and serves the console.
+services:
+  - type: web
+    name: factory-interlock
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: DB_PATH
+        value: /data/interlock.db
