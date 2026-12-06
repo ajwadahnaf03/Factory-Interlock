@@ -139,7 +139,7 @@ export default function App() {
       <div className="banners" aria-live="polite">
         {backendDown && (
           <div className="banner error sticky">
-            Backend unreachable{stream.error ? ` — ${stream.error}` : ''}. Showing last known state; retrying automatically.
+            Backend Unreachable. Showing the last known state and reconnecting automatically.
           </div>
         )}
         {ui.banners.map((b) => (
